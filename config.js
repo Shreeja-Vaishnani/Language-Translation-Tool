@@ -15,6 +15,7 @@ const CONFIG = {
     // Gemini Flash handles massive contexts effortlessly (up to 1M+ tokens), 
     // but we cap it at 30,000 for standard UI stability.
     MAX_CHAR_LENGTH: 30000,
+    MAX_DOCUMENT_SIZE_BYTES: 10 * 1024 * 1024,
 
     // Supported languages paired with native option tags
     // Ensure these codes match the 'value' attributes of your HTML dropdown selectors

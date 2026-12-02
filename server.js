@@ -7,6 +7,8 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
+import multer from 'multer';
+import { extractDocumentText } from './document-utils.js';
 import 'dotenv/config'; // Automatically loads your .env file variables
 
 // Setup __dirname equivalent for modern ES Modules
@@ -19,10 +21,90 @@ const app = express();
 // Configuration
 const PORT = process.env.PORT || 3000;
 const HOST = 'localhost';
+const MAX_DOCUMENT_SIZE_BYTES = 10 * 1024 * 1024;
+const MAX_TEXT_LENGTH = 30000;
+const SUPPORTED_LANGUAGES = {
+    en: 'English',
+    es: 'Spanish',
+    fr: 'French',
+    de: 'German',
+    it: 'Italian',
+    pt: 'Portuguese',
+    ru: 'Russian',
+    ja: 'Japanese',
+    ko: 'Korean',
+    zh: 'Chinese (Simplified)',
+    ar: 'Arabic',
+    hi: 'Hindi',
+    nl: 'Dutch',
+    pl: 'Polish',
+    tr: 'Turkish'
+};
 
 // Initialize Google GenAI Client
 // It automatically looks for process.env.GEMINI_API_KEY
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+
+const documentUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: {
+        fileSize: MAX_DOCUMENT_SIZE_BYTES,
+        files: 1,
+        fields: 1,
+        fieldSize: 256,
+        parts: 2
+    },
+    fileFilter: (req, file, callback) => {
+        const extension = path.extname(file.originalname).toLowerCase();
+        if (extension !== '.pdf' && extension !== '.docx') {
+            callback(new Error('Choose a PDF or DOCX file.'));
+            return;
+        }
+        callback(null, true);
+    }
+});
+
+function receiveDocument(req, res, next) {
+    documentUpload.single('document')(req, res, (error) => {
+        if (!error) {
+            next();
+            return;
+        }
+
+        if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') {
+            res.status(413).json({ error: 'Documents must be 10 MB or smaller.' });
+            return;
+        }
+
+        res.status(400).json({ error: error.message || 'The document upload failed.' });
+    });
+}
+
+async function translateText(text, target) {
+    const response = await ai.models.generateContent({
+        model: 'gemini-2.5-flash',
+        config: {
+            systemInstruction: `You are a precise translation API engine. Translate the user's provided text completely and accurately into the requested target language.
+            Preserve original formatting and line breaks.
+            Output ONLY the final translated string. Do not include any greeting, explanation, pleasantries, or markdown wrap notes.`,
+            temperature: 0.1
+        },
+        contents: `Target Language: ${target}\n\nText:\n${text}`
+    });
+
+    const translation = response.text?.trim();
+    if (!translation) {
+        throw new Error('The translation service returned an empty result.');
+    }
+    return translation;
+}
+
+function getTranslationErrorMessage(error) {
+    if (error?.cause?.code === 'SELF_SIGNED_CERT_IN_CHAIN') {
+        return 'Node.js could not trust the Gemini HTTPS certificate. Try `npm run start:system-ca`; if the error continues, ask your network administrator to install the trusted proxy certificate.';
+    }
+    return error.message || 'Translation failed.';
+}
 
 // Middleware
 app.use(express.static(path.join(__dirname)));
@@ -54,21 +136,8 @@ app.get('/', (req, res) => {
 app.get('/api/config', (req, res) => {
     res.json({
         apiType: 'GEMINI_FLASH',
-        maxCharLength: 30000, // Gemini handles massive token inputs compared to legacy translation APIs
-        supportedLanguages: {
-            en: 'English',
-            es: 'Spanish',
-            fr: 'French',
-            de: 'German',
-            it: 'Italian',
-            pt: 'Portuguese',
-            ru: 'Russian',
-            ja: 'Japanese',
-            ko: 'Korean',
-            zh: 'Chinese (Simplified)',
-            ar: 'Arabic',
-            hi: 'Hindi'
-        }
+        maxCharLength: MAX_TEXT_LENGTH,
+        supportedLanguages: SUPPORTED_LANGUAGES
     });
 });
 
@@ -78,34 +147,24 @@ app.get('/api/config', (req, res) => {
  */
 app.post('/api/translate', async (req, res) => {
     try {
-        const { text, target } = req.body; // destructures incoming payload from frontend app.js
+        const { text, target } = req.body;
 
-        // Validate input
-        if (!text || !target) {
+        if (typeof text !== 'string' || !text.trim() || typeof target !== 'string') {
             return res.status(400).json({
                 error: "Missing required fields: please provide both 'text' and 'target'."
             });
         }
 
-        // Call Google Gemini Flash API
-        const response = await ai.models.generateContent({
-            model: 'gemini-2.5-flash',
-            config: {
-                systemInstruction: `You are a precise translation API engine. Translate the user's provided text completely and accurately into the requested target language. 
-                Preserve all original formatting, markdown tags, line breaks, code structures, or web elements perfectly. 
-                Output ONLY the final translated string. Do not include any greeting, explanation, pleasantries, or markdown wrap notes.`,
-                temperature: 0.1, // Forces accuracy over imaginative vocabulary changes
-            },
-            contents: `Target Language: ${target}\n\nText:\n${text}`,
-        });
+        if (!Object.values(SUPPORTED_LANGUAGES).includes(target)) {
+            return res.status(400).json({ error: 'Choose a supported target language.' });
+        }
+        if (text.length > MAX_TEXT_LENGTH) {
+            return res.status(413).json({ error: `Text must be ${MAX_TEXT_LENGTH} characters or fewer.` });
+        }
 
-        // Extract clean text out of Gemini's object mapping envelope
-        const translatedResult = response.text.trim();
-
-        // Respond back to your front-end web framework
         res.json({
             success: true,
-            translation: translatedResult
+            translation: await translateText(text.trim(), target)
         });
 
     } catch (error) {
@@ -113,7 +172,52 @@ app.post('/api/translate', async (req, res) => {
         res.status(500).json({
             success: false,
             error: 'Translation failed',
-            message: error.message
+            message: getTranslationErrorMessage(error)
+        });
+    }
+});
+
+app.post('/api/translate-document', receiveDocument, async (req, res) => {
+    if (!req.file) {
+        return res.status(400).json({ error: 'Choose a PDF or DOCX document to translate.' });
+    }
+
+    const { target } = req.body;
+    if (typeof target !== 'string' || !Object.values(SUPPORTED_LANGUAGES).includes(target)) {
+        return res.status(400).json({ error: 'Choose a supported target language.' });
+    }
+
+    let sourceText;
+    try {
+        sourceText = await extractDocumentText(req.file.buffer, req.file.originalname);
+    } catch (error) {
+        console.error('Document text extraction failed:', error);
+        const message = error.message.startsWith('The uploaded file is not a valid')
+            ? error.message
+            : 'Could not read the document. Check that it is a valid, unprotected PDF or DOCX file.';
+        return res.status(422).json({ error: message });
+    }
+
+    if (!sourceText) {
+        return res.status(422).json({
+            error: 'No selectable text was found. Scanned or image-only PDFs are not supported.'
+        });
+    }
+    if (sourceText.length > MAX_TEXT_LENGTH) {
+        return res.status(413).json({
+            error: `The extracted text exceeds the ${MAX_TEXT_LENGTH.toLocaleString()}-character limit.`
+        });
+    }
+
+    try {
+        const translation = await translateText(sourceText, target);
+        return res.json({ success: true, sourceText, translation });
+    } catch (error) {
+        console.error('Document translation failed:', error);
+        return res.status(500).json({
+            success: false,
+            error: 'Translation failed',
+            message: getTranslationErrorMessage(error)
         });
     }
 });

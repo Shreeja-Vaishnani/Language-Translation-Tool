@@ -15,6 +15,9 @@ class TranslationApp {
         this.targetText = document.getElementById('translationOutput');
         this.sourceLanguage = document.getElementById('sourceLanguage');
         this.targetLanguage = document.getElementById('targetLanguage');
+        this.documentInput = document.getElementById('documentInput');
+        this.uploadDocumentBtn = document.getElementById('uploadDocumentBtn');
+        this.emptyState = this.targetText.firstElementChild.cloneNode(true);
         this.translateBtn = document.getElementById('translateBtn');
         this.swapBtn = document.getElementById('swapBtn');
         this.copyBtn = document.getElementById('copyBtn');
@@ -33,6 +36,7 @@ class TranslationApp {
         // Initialize state
         this.translatedText = '';
         this.isTranslating = false;
+        this.messageTimer = null;
 
         console.log('Translation App initialized with Gemini Backend Integration');
     }
@@ -56,6 +60,9 @@ class TranslationApp {
         // Clear button
         this.clearBtn.addEventListener('click', () => this.clearAll());
 
+        this.uploadDocumentBtn.addEventListener('click', () => this.documentInput.click());
+        this.documentInput.addEventListener('change', (event) => this.handleDocumentUpload(event));
+
         // Character count update
         this.sourceText.addEventListener('input', () => this.updateCharCount());
 
@@ -72,15 +79,12 @@ class TranslationApp {
      */
     updateCharCount() {
         const length = this.sourceText.value.length;
-        const maxLimit = (typeof CONFIG !== 'undefined' && CONFIG.MAX_CHAR_LENGTH) ? CONFIG.MAX_CHAR_LENGTH : 30000;
+        const configuredLimit = typeof CONFIG !== 'undefined' ? CONFIG.MAX_CHAR_LENGTH : 0;
+        const maxLimit = this.sourceText.maxLength > 0
+            ? this.sourceText.maxLength
+            : configuredLimit || 30000;
         this.charCount.textContent = `${length} / ${maxLimit}`;
-        
-        // Change color if approaching limit
-        if (length > maxLimit * 0.9) {
-            this.charCount.style.color = '#ef4444';
-        } else {
-            this.charCount.style.color = '';
-        }
+        this.charCount.classList.toggle('near-limit', length > maxLimit * 0.9);
     }
 
     /**
@@ -145,7 +149,7 @@ class TranslationApp {
 
             const data = await response.json();
 
-            if (data.success) {
+            if (response.ok && data.success && typeof data.translation === 'string') {
                 this.translatedText = data.translation;
                 this.displayTranslation(data.translation);
 
@@ -155,7 +159,7 @@ class TranslationApp {
 
                 this.showMessage('Text translated successfully!', 'success');
             } else {
-                throw new Error(data.error || 'Server rejected the translation processing request.');
+                throw new Error(data.message || data.error || 'The translation could not be completed.');
             }
 
         } catch (error) {
@@ -166,14 +170,79 @@ class TranslationApp {
         }
     }
 
+    async handleDocumentUpload(event) {
+        const file = event.target.files[0];
+        if (!file) {
+            return;
+        }
+
+        const configuredLimit = typeof CONFIG !== 'undefined' ? CONFIG.MAX_DOCUMENT_SIZE_BYTES : 0;
+        const maxFileSize = configuredLimit || 10 * 1024 * 1024;
+        const supportedFile = /\.(pdf|docx)$/i.test(file.name);
+        if (!supportedFile) {
+            this.showMessage('Choose a PDF or DOCX file.', 'warning');
+            this.documentInput.value = '';
+            return;
+        }
+        if (!file.size || file.size > maxFileSize) {
+            this.showMessage('Choose a non-empty document that is 10 MB or smaller.', 'warning');
+            this.documentInput.value = '';
+            return;
+        }
+        if (this.sourceLanguage.value !== 'auto' &&
+            this.sourceLanguage.value === this.targetLanguage.value) {
+            this.showMessage('Source and target languages must be different.', 'warning');
+            this.documentInput.value = '';
+            return;
+        }
+        if (this.isTranslating) {
+            this.documentInput.value = '';
+            return;
+        }
+
+        this.setLoadingState(true);
+        this.showMessage(`Extracting and translating ${file.name}…`, 'info');
+
+        try {
+            const formData = new FormData();
+            formData.append('target', this.targetLanguage.options[this.targetLanguage.selectedIndex].text);
+            formData.append('document', file);
+
+            const response = await fetch('/api/translate-document', {
+                method: 'POST',
+                body: formData
+            });
+            const data = await response.json();
+
+            if (response.ok &&
+                data.success &&
+                typeof data.sourceText === 'string' &&
+                typeof data.translation === 'string') {
+                this.sourceText.value = data.sourceText;
+                this.updateCharCount();
+                this.translatedText = data.translation;
+                this.displayTranslation(data.translation);
+                this.copyBtn.disabled = false;
+                this.speakBtn.disabled = false;
+                this.showMessage('Document translated successfully.', 'success');
+            } else {
+                throw new Error(data.error || data.message || 'The document could not be translated.');
+            }
+        } catch (error) {
+            console.error('Document translation workflow failure:', error);
+            this.handleError(error);
+        } finally {
+            this.setLoadingState(false);
+            this.documentInput.value = '';
+        }
+    }
+
     /**
      * Display translation in output box
      * @param {string} translation - Translated text
      */
     displayTranslation(translation) {
-        // Preserve line breaks safely on display interface
-        this.targetText.innerHTML = translation.replace(/\n/g, '<br>');
-        this.targetText.classList.add('fade-in');
+        this.targetText.textContent = translation;
     }
 
     /**
@@ -194,16 +263,10 @@ class TranslationApp {
         if (this.translatedText) {
             const tempText = this.sourceText.value;
             this.sourceText.value = this.translatedText;
-            this.targetText.innerHTML = tempText.replace(/\n/g, '<br>');
+            this.targetText.textContent = tempText;
             this.translatedText = tempText;
             this.updateCharCount();
         }
-
-        // Subtle css transformation flip animation
-        this.swapBtn.style.transform = 'rotate(180deg)';
-        setTimeout(() => {
-            this.swapBtn.style.transform = '';
-        }, 300);
 
         this.showMessage('Languages swapped', 'success');
     }
@@ -226,10 +289,11 @@ class TranslationApp {
                 this.showMessage('Copied to clipboard!', 'success');
             }
 
-            const originalText = this.copyBtn.textContent;
-            this.copyBtn.textContent = '✓ Copied!';
+            const copyLabel = this.copyBtn.querySelector('.button-label');
+            const originalText = copyLabel.textContent;
+            copyLabel.textContent = 'Copied';
             setTimeout(() => {
-                this.copyBtn.textContent = originalText;
+                copyLabel.textContent = originalText;
             }, 2000);
 
         } catch (error) {
@@ -285,18 +349,19 @@ class TranslationApp {
             utterance.rate = 1.0;
             utterance.pitch = 1.0;
 
-            const originalText = this.speakBtn.textContent;
-            this.speakBtn.textContent = '🔊 Speaking...';
+            const speakLabel = this.speakBtn.querySelector('.button-label');
+            const originalText = speakLabel.textContent;
+            speakLabel.textContent = 'Speaking…';
 
             window.speechSynthesis.speak(utterance);
 
             utterance.onend = () => {
-                this.speakBtn.textContent = originalText;
+                speakLabel.textContent = originalText;
             };
 
             utterance.onerror = (error) => {
                 console.error('Speech synthesis runtime error:', error);
-                this.speakBtn.textContent = originalText;
+                speakLabel.textContent = originalText;
                 this.showMessage('Speech playback encountered an error.', 'error');
             };
 
@@ -311,14 +376,17 @@ class TranslationApp {
      */
     clearAll() {
         this.sourceText.value = '';
-        this.targetText.innerHTML = '<p class="placeholder-text">Translation will appear here...</p>';
+        this.documentInput.value = '';
+        this.targetText.replaceChildren(this.emptyState.cloneNode(true));
         this.translatedText = '';
         this.copyBtn.disabled = true;
         this.speakBtn.disabled = true;
-        this.messageBox.style.display = 'none';
+        this.messageBox.hidden = true;
+        window.clearTimeout(this.messageTimer);
         this.updateCharCount();
         this.sourceLanguage.value = 'auto';
         this.targetLanguage.value = 'es';
+        window.speechSynthesis?.cancel();
         this.sourceText.focus();
     }
 
@@ -346,11 +414,12 @@ class TranslationApp {
     showMessage(message, type = 'info') {
         this.messageBox.textContent = message;
         this.messageBox.className = `message ${type}`;
-        this.messageBox.style.display = 'block';
+        this.messageBox.hidden = false;
 
         const duration = type === 'error' ? 7000 : 5000;
-        setTimeout(() => {
-            this.messageBox.style.display = 'none';
+        window.clearTimeout(this.messageTimer);
+        this.messageTimer = setTimeout(() => {
+            this.messageBox.hidden = true;
         }, duration);
     }
 
@@ -363,10 +432,17 @@ class TranslationApp {
         this.translateBtn.disabled = isLoading;
         this.sourceLanguage.disabled = isLoading;
         this.targetLanguage.disabled = isLoading;
+        this.swapBtn.disabled = isLoading;
+        this.uploadDocumentBtn.disabled = isLoading;
+        this.documentInput.disabled = isLoading;
+        this.copyBtn.disabled = isLoading || !this.translatedText;
+        this.speakBtn.disabled = isLoading || !this.translatedText;
+        this.clearBtn.disabled = isLoading;
+        this.translateBtn.setAttribute('aria-busy', String(isLoading));
+        this.translateBtn.querySelector('.btn-text').textContent = isLoading ? 'Translating…' : 'Translate';
 
         if (isLoading) {
             this.spinner.classList.remove('hidden');
-            this.targetText.innerHTML = '<p class="loading-placeholder">Processing</p>';
         } else {
             this.spinner.classList.add('hidden');
         }
